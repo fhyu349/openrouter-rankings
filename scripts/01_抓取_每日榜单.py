@@ -135,7 +135,12 @@ def canon_hash(rows) -> str:
 
 
 def save_checksum(source: str, batch: str, rows: list) -> None:
-    """把这一批的校验和记到云端，供本机接续时核对是否被篡改。"""
+    """把这一批的校验和记到云端，供本机接续时核对是否被篡改。
+
+    批次键统一截到秒（去掉 Z / +00:00），否则数据库返回的时区写法对不上，
+    本机查不到校验和就会静默跳过比对。
+    """
+    batch = str(batch)[:19]
     try:
         sb("ingest_checksums?on_conflict=source,batch", "POST",
            [{"source": source, "batch": batch, "rows": len(rows),
