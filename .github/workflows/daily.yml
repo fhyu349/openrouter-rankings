@@ -1,0 +1,46 @@
+name: 每日抓取 OpenRouter 榜单
+
+on:
+  schedule:
+    # UTC 00:20 = 北京时间 08:20。接口的"日"按 UTC 切分，
+    # 留 20 分钟给上一天的数据落定。
+    - cron: "20 0 * * *"
+  workflow_dispatch: {}   # 手动跑一次，用来验证或补抓
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-rankings
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 抓取并落盘
+        run: python "scripts/01_抓取_每日榜单.py" --repo-dir .
+
+      - name: 提交（无变化则跳过）
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "本次抓到的日期已存在且内容一致，无需提交"
+            exit 0
+          fi
+          git commit -m "data: OpenRouter 榜单快照 $(date -u +%F)"
+          for i in 1 2 3; do
+            git push && break
+            echo "push 失败，重试第 $i 次"; sleep 5
+          done
