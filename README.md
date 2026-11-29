@@ -25,7 +25,7 @@ Supabase 表 `openrouter_models_daily`：
 
 - 主键 `(date, model_permaslug, variant)`
 - 字段与接口一一对应（token 用量、请求数、多模态、BYOK、排序值等）
-- 只保留最近 **30 天**，脚本每次跑完自动删除更早的数据
+- 只保留最近 **15 天**，脚本每次跑完自动删除更早的数据
 
 > 注意：Postgres 把未加引号的标识符转成小写，所以接口里的 `rankingMetricValue`
 > 在库里是 `rankingmetricvalue`。
