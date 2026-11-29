@@ -1,10 +1,12 @@
-name: 每日抓取 OpenRouter 榜单
+name: 每日抓取 OpenRouter 模型日榜
 
 on:
   schedule:
-    # UTC 00:20 = 北京时间 08:20。接口的"日"按 UTC 切分，
-    # 留 20 分钟给上一天的数据落定。
+    # 一天跑两次：接口只保留"最近一个完整日"，漏一次就是永久缺口。
+    # UTC 00:20 = 北京 08:20（上一天刚结束，留 20 分钟等数据落定）
+    # UTC 12:20 = 北京 20:20（兜底：00:20 那次若是接口还没发布，这次补上）
     - cron: "20 0 * * *"
+    - cron: "20 12 * * *"
   workflow_dispatch: {}   # 手动跑一次，用来验证或补抓
 
 permissions:
@@ -28,7 +30,12 @@ jobs:
           python-version: "3.12"
 
       - name: 抓取并落盘
-        run: python "scripts/01_抓取_每日榜单.py" --repo-dir .
+        # --allow-empty：接口还没发布完整日时正常退出，不算故障
+        run: python "scripts/01_抓取_每日榜单.py" --repo-dir . --allow-empty
+
+      - name: 校验数据完整性
+        # 硬错误（残缺、串日、合计对不上）会让这一步变红，且不提交
+        run: python "scripts/02_校验_数据完整性.py" --repo-dir .
 
       - name: 提交（无变化则跳过）
         run: |
@@ -36,7 +43,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data
           if git diff --cached --quiet; then
-            echo "本次抓到的日期已存在且内容一致，无需提交"
+            echo "本次抓到的日期已存在且校验通过，无需提交"
             exit 0
           fi
           git commit -m "data: OpenRouter 榜单快照 $(date -u +%F)"
