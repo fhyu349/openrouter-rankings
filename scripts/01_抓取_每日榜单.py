@@ -121,6 +121,31 @@ def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None 
         raise RuntimeError(f"Supabase {exc.code}：{detail[:600]}") from exc
 
 
+
+def canon_hash(rows) -> str:
+    """与接续端一致的规范化哈希：时间字段不参与（数据库会改写其文本形式）。"""
+    import hashlib
+    parts = []
+    for r in rows:
+        d = {k: v for k, v in dict(r).items() if k not in ("captured_at", "t")}
+        parts.append(json.dumps(d, ensure_ascii=False, sort_keys=True,
+                                separators=(",", ":")))
+    parts.sort()
+    return hashlib.sha256(("[" + ",".join(parts) + "]").encode("utf-8")).hexdigest()
+
+
+def save_checksum(source: str, batch: str, rows: list) -> None:
+    """把这一批的校验和记到云端，供本机接续时核对是否被篡改。"""
+    try:
+        sb("ingest_checksums?on_conflict=source,batch", "POST",
+           [{"source": source, "batch": batch, "rows": len(rows),
+             "sha256": canon_hash(rows)}],
+           {"Prefer": "resolution=merge-duplicates,return=minimal"})
+        print(f"  校验和已记：{source}/{batch}（{len(rows)} 行）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! 记校验和失败：{exc}", file=sys.stderr)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
@@ -146,6 +171,7 @@ def main() -> int:
     st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
                {"Prefer": "resolution=merge-duplicates,return=minimal"})
     print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
+    save_checksum("openrouter", day, day_rows)
 
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=RETENTION_DAYS)).isoformat()
     st2, _ = sb(f"{TABLE}?date=lt.{cutoff}", "DELETE", None, {"Prefer": "return=minimal"})
