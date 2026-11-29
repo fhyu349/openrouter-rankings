@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -50,7 +51,7 @@ INT_FIELDS = [
     "num_video_prompt", "video_output_seconds", "rerank_documents",
     "stt_transcript_characters", "num_audio_prompt", "total_tool_calls",
     "requests_with_tool_call_errors", "total_byok_prompt_tokens",
-    "total_byok_completion_tokens", "rankingMetricValue",
+    "total_byok_completion_tokens",
 ]
 
 
@@ -96,6 +97,8 @@ def to_row(r: dict, day: str) -> dict:
     }
     for f in INT_FIELDS:
         row[f] = int(r.get(f) or 0)
+    # Postgres 把未加引号的标识符转成小写，所以库里这一列叫 rankingmetricvalue
+    row["rankingmetricvalue"] = int(r.get("rankingMetricValue") or 0)
     return row
 
 
@@ -109,9 +112,13 @@ def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None 
     }
     headers.update(extra_headers or {})
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        body = resp.read().decode()
-        return resp.status, (json.loads(body) if body.strip() else None)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = resp.read().decode()
+            return resp.status, (json.loads(body) if body.strip() else None)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "ignore")
+        raise RuntimeError(f"Supabase {exc.code}：{detail[:600]}") from exc
 
 
 def main() -> int:
@@ -127,8 +134,8 @@ def main() -> int:
     total = sum(r["total_prompt_tokens"] + r["total_completion_tokens"] for r in day_rows)
     print(f"快照日 {day}：{len(day_rows)} 个模型，{total:,} tokens")
     print("Top5：" + "，".join(
-        f"{r['model_permaslug']}={r['rankingMetricValue']:,}"
-        for r in sorted(day_rows, key=lambda x: -x["rankingMetricValue"])[:5]))
+        f"{r['model_permaslug']}={r['rankingmetricvalue']:,}"
+        for r in sorted(day_rows, key=lambda x: -x["rankingmetricvalue"])[:5]))
 
     if args.dry_run:
         print("dry-run，不写库")
