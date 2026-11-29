@@ -2,15 +2,10 @@ name: 每日抓取 OpenRouter 模型日榜
 
 on:
   schedule:
-    # 一天跑两次：接口只保留"最近一个完整日"，漏一次就是永久缺口。
-    # UTC 00:20 = 北京 08:20（上一天刚结束，留 20 分钟等数据落定）
-    # UTC 12:20 = 北京 20:20（兜底：00:20 那次若是接口还没发布，这次补上）
+    # 一天两次：UTC 00:20 / 12:20。接口只保留最近一个完整日，漏一次就是永久缺口。
     - cron: "20 0 * * *"
     - cron: "20 12 * * *"
-  workflow_dispatch: {}   # 手动跑一次，用来验证或补抓
-
-permissions:
-  contents: write
+  workflow_dispatch: {}
 
 concurrency:
   group: daily-rankings
@@ -29,25 +24,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 抓取并落盘
-        # --allow-empty：接口还没发布完整日时正常退出，不算故障
-        run: python "scripts/01_抓取_每日榜单.py" --repo-dir . --allow-empty
-
-      - name: 校验数据完整性
-        # 硬错误（残缺、串日、合计对不上）会让这一步变红，且不提交
-        run: python "scripts/02_校验_数据完整性.py" --repo-dir .
-
-      - name: 提交（无变化则跳过）
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data
-          if git diff --cached --quiet; then
-            echo "本次抓到的日期已存在且校验通过，无需提交"
-            exit 0
-          fi
-          git commit -m "data: OpenRouter 榜单快照 $(date -u +%F)"
-          for i in 1 2 3; do
-            git push && break
-            echo "push 失败，重试第 $i 次"; sleep 5
-          done
+      - name: 抓取并写入 Supabase
+        # 数据不落仓库，直接写云数据库；脚本自己清理 30 天前的数据。
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python "scripts/01_抓取_每日榜单.py"
