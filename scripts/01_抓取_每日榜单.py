@@ -3,7 +3,7 @@
 """抓取 OpenRouter 模型日榜，直接写入 Supabase（仓库只存代码，不存数据）。
 
 为什么写数据库而不是提交文件：每 12 小时一个 500KB 的 JSON commit 进 git，
-历史 blob 会无限膨胀；写进 Supabase 只保留最近 30 天，空间可控。
+历史 blob 会无限膨胀；写进 Supabase 只保留最近 15 天，空间可控。
 
 环境变量（GitHub Actions 里由 Secrets 注入）：
     SUPABASE_URL           https://<project>.supabase.co
@@ -37,7 +37,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 TABLE = "openrouter_models_daily"
-RETENTION_DAYS = 30
+RETENTION_DAYS = 15
 MIN_DAY_ROWS = 50
 DOMINANCE_RATIO = 10
 
