@@ -81,7 +81,13 @@ python scripts/01_抓取_每日榜单.py --repo-dir . --dry-run   # 只看摘要
 ## 读取方式
 
 ```
+# 境外 / 有代理
 https://raw.githubusercontent.com/fhyu349/openrouter-rankings/main/data/latest.json
 https://raw.githubusercontent.com/fhyu349/openrouter-rankings/main/data/index.json
-https://cdn.jsdelivr.net/gh/fhyu349/openrouter-rankings@main/data/latest.json   # 国内更稳
+
+# 国内直连（实测 2026-11-29：raw 与 jsDelivr 都会被 reset，gh-proxy 可用）
+https://gh-proxy.com/https://raw.githubusercontent.com/fhyu349/openrouter-rankings/main/data/latest.json
+https://gh-proxy.com/https://raw.githubusercontent.com/fhyu349/openrouter-rankings/main/data/index.json
 ```
+
+`data/daily/YYYY-MM-DD.json` 同理，把 `latest.json` 换成对应路径即可。
