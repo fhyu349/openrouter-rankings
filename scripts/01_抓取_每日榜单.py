@@ -38,6 +38,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 TABLE = "openrouter_models_daily"
 RETENTION_DAYS = 15
+CHANGE_DP = 9   # change 浮点统一保留的小数位（见 _canon_change）
 MIN_DAY_ROWS = 50
 DOMINANCE_RATIO = 10
 
@@ -87,13 +88,27 @@ def pick_day(rows: list[dict]) -> tuple[str, int]:
     return day, n
 
 
+def _canon_change(v):
+    """change 是唯一的浮点列；Supabase 的 numeric 只留 15 位小数，
+    接口给的是 17 位有效数字，回读时会少几位，导致两端算出的校验和对不上。
+    存储前统一四舍五入到 CHANGE_DP 位：库能原样存下、读回来也一字不差。"""
+    if isinstance(v, float):
+        return round(v, CHANGE_DP)
+    return v
+
+
+# 接续端会把库里的 rankingmetricvalue 改名成接口写法再入库；两端做哈希前
+# 统一压回小写，否则同样的数据在两端的键名不同，哈希永远对不上。
+_KEY_ALIAS = {"rankingMetricValue": "rankingmetricvalue"}
+
+
 def to_row(r: dict, day: str) -> dict:
     row = {
         "date": day,
         "model_permaslug": r.get("model_permaslug"),
         "variant": r.get("variant") or "standard",
         "variant_permaslug": r.get("variant_permaslug"),
-        "change": r.get("change"),
+        "change": _canon_change(r.get("change")),
     }
     for f in INT_FIELDS:
         row[f] = int(r.get(f) or 0)
@@ -127,7 +142,8 @@ def canon_hash(rows) -> str:
     import hashlib
     parts = []
     for r in rows:
-        d = {k: v for k, v in dict(r).items() if k not in ("captured_at", "t")}
+        d = {_KEY_ALIAS.get(k, k): _canon_change(v) for k, v in dict(r).items()
+             if k not in ("captured_at", "t")}
         parts.append(json.dumps(d, ensure_ascii=False, sort_keys=True,
                                 separators=(",", ":")))
     parts.sort()
