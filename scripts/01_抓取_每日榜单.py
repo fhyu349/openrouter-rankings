@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -204,6 +205,35 @@ def save_checksum(source: str, batch: str, rows: list, sha: str | None = None) -
     print(f"  校验和已记：{source}/{batch}（{len(rows)} 行，{sha[:12]}…）")
 
 
+def same_day_rows(api_rows: list[dict], db_rows: list[dict]) -> bool:
+    """比较接口行与库中回读行，判断"值"是否一致。
+
+    change 是浮点，Supabase 的 numeric 只保留约 15 位有效数字，
+    接口给 47220585.06153846、库里回 47220585.0615385，值不等但只差 1e-16；
+    对 change 用相对误差比较，其余字段严格相等。
+    """
+    if len(api_rows) != len(db_rows):
+        return False
+    key = lambda r: (r.get("model_permaslug"), r.get("variant"))  # noqa: E731
+    a = {key(r): r for r in api_rows}
+    b = {key(r): r for r in db_rows}
+    if set(a) != set(b):
+        return False
+    fields = [f for f in (api_rows[0] if api_rows else {}) if f != "change"]
+    for k, ra in a.items():
+        rb = b[k]
+        for f in fields:
+            if ra.get(f) != rb.get(f):
+                return False
+        x, y = ra.get("change"), rb.get("change")
+        if x is None or y is None:
+            if x is not y:
+                return False
+        elif not math.isclose(float(x), float(y), rel_tol=1e-12, abs_tol=1e-12):
+            return False
+    return True
+
+
 def validate_day(day: str, day_rows: list[dict]) -> None:
     """写入前的基本合理性检查，挡住截断/重复/全零这类坏批次。"""
     seen: set[tuple] = set()
@@ -297,16 +327,31 @@ def main() -> int:
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
 
-    sha = canon_hash(day_rows)
+    # 校验和必须按**库里回读的行**算，不能按接口原始行算：
+    # Supabase 的 numeric 会把 change 从 47220585.06153846 存成 47220585.0615385，
+    # 按接口行算出来的 sha 与本机回读永远对不上（12-01 就是这么卡的）。
+    q = (f"{TABLE}?select=*&date=eq.{urllib.parse.quote(day)}"
+         f"&order=model_permaslug.asc,variant.asc")
+    db_rows = fetch_all(q)
     old = get_checksum("openrouter", day)
-    if old == sha:
+    db_sha = canon_hash(db_rows)
+    same = same_day_rows(day_rows, db_rows)
+
+    if same and old and old == db_sha:
         # 同一版本不重复写库：小时任务里大多数轮次都会走到这里
-        print(f"云端已是同一版本（{sha[:12]}…），跳过写入")
+        print(f"云端已是同一版本（{old[:12]}…），跳过写入")
     else:
-        st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
-                   {"Prefer": "resolution=merge-duplicates,return=minimal"})
-        print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
-        save_checksum("openrouter", day, day_rows, sha)
+        if same:
+            print("数据未变，只校正校验和")
+        else:
+            st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
+                       {"Prefer": "resolution=merge-duplicates,return=minimal"})
+            print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
+            db_rows = fetch_all(q)          # 回读，按库里的最终表示算哈希
+            db_sha = canon_hash(db_rows)
+            if len(db_rows) != len(day_rows):
+                raise SystemExit(f"回读 {len(db_rows)} 行 ≠ 写入 {len(day_rows)} 行")
+        save_checksum("openrouter", day, db_rows, db_sha)
 
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=RETENTION_DAYS)).isoformat()
     st2, _ = sb(f"{TABLE}?date=lt.{cutoff}", "DELETE", None, {"Prefer": "return=minimal"})
