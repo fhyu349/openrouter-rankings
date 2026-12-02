@@ -83,7 +83,10 @@ def fetch(retries: int = 6, timeout: int = 90) -> dict:
     raise SystemExit(f"抓取失败：{last}")
 
 
-CAPTURE_HOURS = range(0, 4)   # 00:00-03:59 UTC 采前一 UTC 日
+# API 的 view=day 以"最后一个完整小时"为 as-of；07:44 请求返回的最新桶是 06:00，
+# 说明 00:xx 请求的 24h 窗口在 00:00 收口，基本等于前一 UTC 日。
+# 01:xx 之后会带进当天 1-3 小时，所以窗口只留 00:00-00:59。
+CAPTURE_HOURS = range(0, 1)   # 00:00-00:59 UTC 采前一 UTC 日
 # 新口径（view=day）从这天开始；之前的行是 view=week 的旧数据，
 # 发现它们还在就拒绝写入，避免新旧口径混在一张表里。
 DAILY_EPOCH = "2026-12-02"
@@ -92,9 +95,10 @@ DAILY_EPOCH = "2026-12-02"
 def capture_target(now: datetime | None = None) -> str:
     """这次采集要落成哪一天：前一个 UTC 日。
 
-    view=day 返回的是"截至请求时刻的最近 24 小时"，不是日历日。
-    在 00:00-03:59 UTC 采，24 小时窗口基本覆盖前一天；延迟越大偏差越大，
-    所以窗口之外的定时轮次直接跳过，宁缺不假。
+    view=day 返回的是"最近 24 小时"，不是日历日桶；但 API 以最后一个完整小时
+    为 as-of（07:44 请求返回 06:00 桶），所以 00:00-00:59 UTC 的请求，窗口在
+    00:00 收口，基本等于前一个 UTC 日。01:xx 之后会带进当天 1-3 小时，
+    窗口之外的定时轮次直接跳过，宁缺不假。
     """
     now = now or datetime.now(timezone.utc)
     return (now.date() - timedelta(days=1)).isoformat()
@@ -343,8 +347,9 @@ def main() -> int:
     validate_day(day, day_rows)
 
     total = sum(r["total_prompt_tokens"] + r["total_completion_tokens"] for r in day_rows)
-    print(f"目标日 {day}（view=day 滚动 24h，采集于 {now:%Y-%m-%d %H:%M} UTC）："
-          f"{len(day_rows)} 个模型，{total:,} tokens")
+    asof = max((str(r.get("date") or "") for r in rows), default="")
+    print(f"目标日 {day}（view=day 24h，API as-of {asof or '?'}，"
+          f"采集于 {now:%Y-%m-%d %H:%M} UTC）：{len(day_rows)} 个模型，{total:,} tokens")
     print("Top5：" + "，".join(
         f"{r['model_permaslug']}={r['rankingmetricvalue']:,}"
         for r in sorted(day_rows, key=lambda x: -x["rankingmetricvalue"])[:5]))
@@ -353,8 +358,8 @@ def main() -> int:
         print("dry-run，不写库")
         return 0
     if not in_capture_window(now):
-        print(f"当前 {now:%H:%M} UTC 不在 00:00-03:59 采集窗口，跳过写入"
-              f"（避免把偏了一整天的滚动窗口标成日历日）")
+        print(f"当前 {now:%H:%M} UTC 不在 00:00-00:59 采集窗口，跳过写入"
+              f"（01:xx 之后 24h 窗口会带进当天用量）")
         return 0
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
