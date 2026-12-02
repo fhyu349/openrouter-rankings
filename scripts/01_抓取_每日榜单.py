@@ -150,8 +150,8 @@ def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None 
                 return resp.status, (json.loads(body) if body.strip() else None)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "ignore")
-            # 4xx 是请求本身的问题，重试没用；5xx/超时才退避重试
-            if exc.code < 500:
+            # 4xx 是请求本身的问题，重试没用；5xx/429/超时才退避重试
+            if exc.code < 500 and exc.code != 429:
                 raise RuntimeError(f"Supabase {exc.code}：{detail[:600]}") from exc
             last = f"HTTP {exc.code}：{detail[:300]}"
         except Exception as exc:  # noqa: BLE001
