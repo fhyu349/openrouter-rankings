@@ -84,6 +84,9 @@ def fetch(retries: int = 6, timeout: int = 90) -> dict:
 
 
 CAPTURE_HOURS = range(0, 4)   # 00:00-03:59 UTC 采前一 UTC 日
+# 新口径（view=day）从这天开始；之前的行是 view=week 的旧数据，
+# 发现它们还在就拒绝写入，避免新旧口径混在一张表里。
+DAILY_EPOCH = "2026-12-02"
 
 
 def capture_target(now: datetime | None = None) -> str:
@@ -355,6 +358,12 @@ def main() -> int:
         return 0
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
+
+    _, old_rows = sb(f"{TABLE}?select=date&date=lt.{DAILY_EPOCH}&limit=1")
+    if old_rows:
+        raise SystemExit(
+            f"库里还有 {DAILY_EPOCH} 之前的旧口径数据（view=week 的滚动周总量）；"
+            f"请先运行 --purge --yes，否则新日数据会和旧的混在一起")
 
     # 校验和必须按**库里回读的行**算，不能按接口原始行算：
     # Supabase 的 numeric 会把 change 从 47220585.06153846 存成 47220585.0615385，
