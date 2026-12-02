@@ -40,7 +40,10 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-API = "https://openrouter.ai/api/frontend/v1/public/stats/rankings/models"
+# view=day 是关键：不带 view 时接口默认 week，返回的是滚动 7 天总量，
+# 不是单日用量（旧数据 111T/天 的误读就是这么来的）。
+API = ("https://openrouter.ai/api/frontend/v1/public/stats/rankings/models"
+       "?view=day")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
@@ -80,27 +83,23 @@ def fetch(retries: int = 6, timeout: int = 90) -> dict:
     raise SystemExit(f"抓取失败：{last}")
 
 
-def pick_day(rows: list[dict]) -> tuple[str, list[dict]]:
-    """取"最近一个已经结束的 UTC 日"。
+CAPTURE_HOURS = range(0, 4)   # 00:00-03:59 UTC 采前一 UTC 日
 
-    接口只暴露已完结的日桶，且每个 (模型, 变体) 只出现在它最近有量的一天，
-    所以 max(date) 就是最新完整日。旧版用"行数占绝对多数（10 倍）"来判断，
-    跨日窗口里两天行数接近时会直接判"没有完整日"而不写——这正是 12-01
-    在 12-01 12:20 那轮被跳过、随后 12-02 00:20 又没触发的丢档组合。
+
+def capture_target(now: datetime | None = None) -> str:
+    """这次采集要落成哪一天：前一个 UTC 日。
+
+    view=day 返回的是"截至请求时刻的最近 24 小时"，不是日历日。
+    在 00:00-03:59 UTC 采，24 小时窗口基本覆盖前一天；延迟越大偏差越大，
+    所以窗口之外的定时轮次直接跳过，宁缺不假。
     """
-    today = datetime.now(timezone.utc).date().isoformat()
-    counts: dict[str, int] = {}
-    for r in rows:
-        d = str(r.get("date", ""))[:10]
-        if d and d < today:          # 今天不完整，永远不取
-            counts[d] = counts.get(d, 0) + 1
-    if not counts:
-        raise SystemExit("接口没有返回任何已完结的日期")
-    day = max(counts)
-    day_rows = [r for r in rows if str(r.get("date", ""))[:10] == day]
-    if len(day_rows) < MIN_DAY_ROWS:
-        raise SystemExit(f"{day} 只有 {len(day_rows)} 行，少于 {MIN_DAY_ROWS}，本次不写")
-    return day, day_rows
+    now = now or datetime.now(timezone.utc)
+    return (now.date() - timedelta(days=1)).isoformat()
+
+
+def in_capture_window(now: datetime | None = None) -> bool:
+    now = now or datetime.now(timezone.utc)
+    return now.hour in CAPTURE_HOURS
 
 
 def _canon_change(v):
@@ -297,32 +296,62 @@ def repair_checksums(source: str = "openrouter", *, dry_run: bool = False) -> in
     return 0
 
 
+def purge_all() -> int:
+    """清空云端日榜数据和 openrouter 校验和；不可恢复，必须显式确认。"""
+    st, _ = sb(f"{TABLE}?date=gte.1900-01-01", "DELETE", None,
+               {"Prefer": "return=minimal"})
+    print(f"删除 {TABLE} 全部行：HTTP {st}")
+    st2, _ = sb(f"{CHECKSUMS_TABLE}?source=eq.openrouter", "DELETE", None,
+                {"Prefer": "return=minimal"})
+    print(f"删除 ingest_checksums 的 openrouter 记录：HTTP {st2}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--repair-checksums", action="store_true",
                     help="按库中现有数据重算并写回校验和（运维用）")
+    ap.add_argument("--purge", action="store_true",
+                    help="清空云端日榜全部数据和 openrouter 校验和（不可恢复）")
+    ap.add_argument("--yes", action="store_true", help="与 --purge 连用，确认删除")
     args = ap.parse_args()
+
+    if args.purge:
+        if not args.yes:
+            raise SystemExit("--purge 需要同时加 --yes 确认")
+        if not SB_URL or not SB_KEY:
+            raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
+        return purge_all()
 
     if args.repair_checksums:
         if not SB_URL or not SB_KEY:
             raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
         return repair_checksums(dry_run=args.dry_run)
 
+    now = datetime.now(timezone.utc)
     payload = fetch()
     rows = payload.get("data") or []
-    day, day_rows = pick_day(rows)
-    day_rows = [to_row(r, day) for r in day_rows]
+    day = capture_target(now)
+    # view=day 是一整段滚动 24 小时，不按 payload 里的 date 切；整批落到目标日
+    day_rows = [to_row(r, day) for r in rows]
+    if len(day_rows) < MIN_DAY_ROWS:
+        raise SystemExit(f"接口只回了 {len(day_rows)} 行，少于 {MIN_DAY_ROWS}，本次不写")
     validate_day(day, day_rows)
 
     total = sum(r["total_prompt_tokens"] + r["total_completion_tokens"] for r in day_rows)
-    print(f"快照日 {day}：{len(day_rows)} 个模型，{total:,} tokens")
+    print(f"目标日 {day}（view=day 滚动 24h，采集于 {now:%Y-%m-%d %H:%M} UTC）："
+          f"{len(day_rows)} 个模型，{total:,} tokens")
     print("Top5：" + "，".join(
         f"{r['model_permaslug']}={r['rankingmetricvalue']:,}"
         for r in sorted(day_rows, key=lambda x: -x["rankingmetricvalue"])[:5]))
 
     if args.dry_run:
         print("dry-run，不写库")
+        return 0
+    if not in_capture_window(now):
+        print(f"当前 {now:%H:%M} UTC 不在 00:00-03:59 采集窗口，跳过写入"
+              f"（避免把偏了一整天的滚动窗口标成日历日）")
         return 0
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")

@@ -1,31 +1,35 @@
 # OpenRouter 模型日榜 · 采集
 
-每小时 UTC :25 由 GitHub Actions 抓一次 OpenRouter 模型榜单，
+每天 **00:00-03:59 UTC 每 20 分钟**由 GitHub Actions 试采一次，
 **数据直接写进 Supabase**（不落仓库）。仓库只存代码。
 
-## 数据源
+## 数据源与口径
 
 ```
-GET https://openrouter.ai/api/frontend/v1/public/stats/rankings/models
+GET https://openrouter.ai/api/frontend/v1/public/stats/rankings/models?view=day
 ```
 
-接口只暴露"已经结束的 UTC 日"，每个 `(模型, 变体)` 只返回它最近有量的一天，
-所以 payload 里最大的 `date` 就是最新完整日。当日数据在次日仍会被修订
-（隐私请求剔除、用量结算有延迟），所以小时级重抓，值变了就覆盖；同一版本
-（sha256 相同）不会重复写库。
+**必须带 `view=day`**。不带 `view` 时接口默认 `week`，返回的是滚动 7 天总量，
+不是单日用量——旧数据里 DeepSeek「111T/天」的误读就是这么来的
+（官方 `rankings.md` 写的是 111T tokens/**week**）。
+
+`view=day` 返回的是**截至请求时刻的最近 24 小时**，不是日历日。脚本只在
+00:00-03:59 UTC 采，把这一批落到**前一个 UTC 日**；窗口之外的定时轮次直接跳过，
+避免把偏了一整天的滚动窗口标成日历日。GitHub schedule 会延迟，窗口内每 20 分钟
+一轮，第一轮成功写入后，后续轮次按 sha256 判重/覆盖，取窗口内最后一次的值。
 
 ## 目录
 
 ```
 scripts/01_抓取_每日榜单.py        抓取 + 写 Supabase + 清理 30 天前数据
-.github/workflows/daily.yml       每小时 :25 的定时任务
+.github/workflows/daily.yml       00-04 UTC 每 20 分钟的定时任务
 ```
 
 ## 数据存在哪
 
 Supabase 表 `openrouter_models_daily`：
 
-- 主键 `(date, model_permaslug, variant)`
+- 主键 `(date, model_permaslug, variant)`；`date` = 目标 UTC 日历日
 - 字段与接口一一对应（token 用量、请求数、多模态、BYOK、排序值等）
 - 只保留最近 **30 天**，脚本每次跑完自动删除更早的数据
 
@@ -43,26 +47,20 @@ Supabase 表 `openrouter_models_daily`：
 - 本机接续时，**校验和不一致只记一条「校验差异」日志，继续入库，不再阻断**。
   硬校验是：行数 50~5000、行数与云端记录的 `rows` 一致、主键唯一、日期一致、
   数值非负且非全零、落库后行数复核；
-- 校验和写入后会**回读核对**，写失败会让 Action 变红，下一轮小时任务自动重试；
+- 校验和写入后会**回读核对**，写失败会让 Action 变红；
 - 数据值没变、只是校验和落后时，只校正校验和，不重写数据。
 
 > 校验和与数据在同一个 Supabase 项目里，持有 service_role 的人可以同时改两者，
-> 所以它不是安全边界，主要用来发现截断/误写。anon 键实测无写权限（401），
-> 日常风险很低；要防 service_role 泄露，需要另设一个只存在于 GitHub Secrets 的
-> HMAC 密钥来签名。
+> 所以它不是安全边界，主要用来发现截断/误写。anon 键实测无写权限（401）。
 
-历史账（旧版写入后校验和没落库）用一次性修复：
+## 清空数据（不可恢复）
 
 ```bash
-python scripts/01_抓取_每日榜单.py --repair-checksums
+python scripts/01_抓取_每日榜单.py --purge --yes
 ```
 
-或在 Actions 页面手动运行 workflow，把 `repair` 勾上。
-修复会信任库中现有数据，属于显式运维操作，不会在每次抓取时自动跑。
-
-> 局限：校验和与数据在同一个 Supabase 项目里，能写数据的人（持有 service_role）
-> 也能改校验和。它能挡住误写、截断和只有读权限的篡改，挡不住 service_role 泄露。
-> 如果担心这一点，下一步应改成用只存在于 GitHub Secrets 的 HMAC 密钥签名。
+或在 Actions 页面手动运行 workflow，把 `purge` 勾上。会删除
+`openrouter_models_daily` 全部行和 `ingest_checksums` 里 `source=openrouter` 的记录。
 
 ## 运行时需要的密钥
 
@@ -75,7 +73,7 @@ python scripts/01_抓取_每日榜单.py --repair-checksums
 
 ```bash
 SUPABASE_URL=... SUPABASE_SERVICE_KEY=... python scripts/01_抓取_每日榜单.py
-python scripts/01_抓取_每日榜单.py --dry-run              # 只抓不写
+python scripts/01_抓取_每日榜单.py --dry-run              # 只抓不写（任何时刻都可预览）
 python scripts/01_抓取_每日榜单.py --repair-checksums    # 重算校验和
 ```
 
