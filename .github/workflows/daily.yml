@@ -1,11 +1,18 @@
-name: 每日抓取 OpenRouter 模型日榜
+name: 每小时抓取 OpenRouter 模型日榜
 
 on:
   schedule:
-    # 一天两次：UTC 00:20 / 12:20。接口只保留最近一个完整日，漏一次就是永久缺口。
-    - cron: "20 0 * * *"
-    - cron: "20 12 * * *"
-  workflow_dispatch: {}
+    # 每小时 :25（UTC）。接口只暴露"已结束的 UTC 日"，零点后才出现新的一天；
+    # 小时级重抓有两个作用：GitHub cron 经常延迟几小时，多轮兜底；
+    # 以及当日数据在次日仍会被修订（隐私请求剔除/结算延迟），重抓才能落到最终值。
+    # 脚本内按 sha256 判重，同一版本不会重复写库。
+    - cron: "25 * * * *"
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: "按库中现有数据重算校验和（修历史账，一次性）"
+        type: boolean
+        default: false
 
 concurrency:
   group: daily-rankings
@@ -14,7 +21,7 @@ concurrency:
 jobs:
   snapshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,4 +36,9 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
-        run: python "scripts/01_抓取_每日榜单.py"
+        run: |
+          if [ "${{ github.event.inputs.repair }}" = "true" ]; then
+            python "scripts/01_抓取_每日榜单.py" --repair-checksums
+          else
+            python "scripts/01_抓取_每日榜单.py"
+          fi

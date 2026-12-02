@@ -2,16 +2,23 @@
 # -*- coding: utf-8 -*-
 """抓取 OpenRouter 模型日榜，直接写入 Supabase（仓库只存代码，不存数据）。
 
-为什么写数据库而不是提交文件：每 12 小时一个 500KB 的 JSON commit 进 git，
-历史 blob 会无限膨胀；写进 Supabase 只保留最近 15 天，空间可控。
+为什么写数据库而不是提交文件：每小时一个 500KB 的 JSON commit 进 git，
+历史 blob 会无限膨胀；写进 Supabase 只保留最近 30 天，空间可控。
+
+接口行为（2026-12 实测）：
+  * 只暴露"已经结束的 UTC 日"，每个 (模型, 变体) 只返回它最近有量的一天；
+    所以 payload 里最大的 date 就是最新完整日，不需要再按行数做"多数日"判断。
+  * 当日数据在次日仍会被修订（隐私请求剔除、用量结算有延迟），
+    因此每小时重抓一遍、值变了就覆盖，直到该日滑出接口窗口。
 
 环境变量（GitHub Actions 里由 Secrets 注入）：
     SUPABASE_URL           https://<project>.supabase.co
     SUPABASE_SERVICE_KEY   service_role 密钥（写入用，绕过 RLS）
 
 用法：
-    python scripts/01_抓取_每日榜单.py                 # 抓取并写库
-    python scripts/01_抓取_每日榜单.py --dry-run       # 只抓不写
+    python scripts/01_抓取_每日榜单.py                    # 抓取并写库
+    python scripts/01_抓取_每日榜单.py --dry-run          # 只抓不写
+    python scripts/01_抓取_每日榜单.py --repair-checksums # 按库中现有数据重算校验和
 """
 
 from __future__ import annotations
@@ -37,10 +44,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 TABLE = "openrouter_models_daily"
-RETENTION_DAYS = 15
+CHECKSUMS_TABLE = "ingest_checksums"
+RETENTION_DAYS = 30
 CHANGE_DP = 9   # change 浮点统一保留的小数位（见 _canon_change）
 MIN_DAY_ROWS = 50
-DOMINANCE_RATIO = 10
 
 SB_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SB_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
@@ -56,7 +63,7 @@ INT_FIELDS = [
 ]
 
 
-def fetch(retries: int = 5, timeout: int = 60) -> dict:
+def fetch(retries: int = 6, timeout: int = 90) -> dict:
     last = None
     for attempt in range(retries):
         try:
@@ -66,26 +73,33 @@ def fetch(retries: int = 5, timeout: int = 60) -> dict:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             last = exc
-            wait = 2 ** attempt
+            wait = min(2 ** attempt, 30)
             print(f"  ! 第 {attempt + 1} 次失败：{exc}，{wait}s 后重试", file=sys.stderr)
             time.sleep(wait)
     raise SystemExit(f"抓取失败：{last}")
 
 
-def pick_day(rows: list[dict]) -> tuple[str, int]:
+def pick_day(rows: list[dict]) -> tuple[str, list[dict]]:
+    """取"最近一个已经结束的 UTC 日"。
+
+    接口只暴露已完结的日桶，且每个 (模型, 变体) 只出现在它最近有量的一天，
+    所以 max(date) 就是最新完整日。旧版用"行数占绝对多数（10 倍）"来判断，
+    跨日窗口里两天行数接近时会直接判"没有完整日"而不写——这正是 12-01
+    在 12-01 12:20 那轮被跳过、随后 12-02 00:20 又没触发的丢档组合。
+    """
+    today = datetime.now(timezone.utc).date().isoformat()
     counts: dict[str, int] = {}
     for r in rows:
         d = str(r.get("date", ""))[:10]
-        if d:
+        if d and d < today:          # 今天不完整，永远不取
             counts[d] = counts.get(d, 0) + 1
     if not counts:
-        raise SystemExit("接口没有返回任何日期")
-    ranked = sorted(counts.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)
-    day, n = ranked[0]
-    runner = ranked[1][1] if len(ranked) > 1 else 0
-    if n < MIN_DAY_ROWS or (runner and n < runner * DOMINANCE_RATIO):
-        raise SystemExit(f"没有可确认的完整日（主 {day}={n}，次={runner}），本次不写")
-    return day, n
+        raise SystemExit("接口没有返回任何已完结的日期")
+    day = max(counts)
+    day_rows = [r for r in rows if str(r.get("date", ""))[:10] == day]
+    if len(day_rows) < MIN_DAY_ROWS:
+        raise SystemExit(f"{day} 只有 {len(day_rows)} 行，少于 {MIN_DAY_ROWS}，本次不写")
+    return day, day_rows
 
 
 def _canon_change(v):
@@ -117,7 +131,8 @@ def to_row(r: dict, day: str) -> dict:
     return row
 
 
-def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None = None):
+def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None = None,
+       retries: int = 3):
     url = f"{SB_URL}/rest/v1/{path}"
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {
@@ -126,14 +141,26 @@ def sb(path: str, method: str = "GET", payload=None, extra_headers: dict | None 
         "Content-Type": "application/json",
     }
     headers.update(extra_headers or {})
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = resp.read().decode()
-            return resp.status, (json.loads(body) if body.strip() else None)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "ignore")
-        raise RuntimeError(f"Supabase {exc.code}：{detail[:600]}") from exc
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = resp.read().decode()
+                return resp.status, (json.loads(body) if body.strip() else None)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "ignore")
+            # 4xx 是请求本身的问题，重试没用；5xx/超时才退避重试
+            if exc.code < 500:
+                raise RuntimeError(f"Supabase {exc.code}：{detail[:600]}") from exc
+            last = f"HTTP {exc.code}：{detail[:300]}"
+        except Exception as exc:  # noqa: BLE001
+            last = str(exc)
+        if attempt + 1 < retries:
+            wait = 2 * (attempt + 1)
+            print(f"  ! Supabase 请求失败：{last}，{wait}s 后重试", file=sys.stderr)
+            time.sleep(wait)
+    raise RuntimeError(f"Supabase 请求失败（已重试 {retries} 次）：{last}")
 
 
 
@@ -150,32 +177,113 @@ def canon_hash(rows) -> str:
     return hashlib.sha256(("[" + ",".join(parts) + "]").encode("utf-8")).hexdigest()
 
 
-def save_checksum(source: str, batch: str, rows: list) -> None:
+def get_checksum(source: str, batch: str) -> str:
+    """读云端这一批的 sha256；没有就返回空串。"""
+    batch = str(batch)[:19]
+    _, data = sb(f"{CHECKSUMS_TABLE}?select=sha256"
+                 f"&source=eq.{urllib.parse.quote(source)}"
+                 f"&batch=eq.{urllib.parse.quote(batch)}")
+    return (data[0].get("sha256") if data else "") or ""
+
+
+def save_checksum(source: str, batch: str, rows: list, sha: str | None = None) -> None:
     """把这一批的校验和记到云端，供本机接续时核对是否被篡改。
 
-    批次键统一截到秒（去掉 Z / +00:00），否则数据库返回的时区写法对不上，
-    本机查不到校验和就会静默跳过比对。
+    这里必须**写完回读**：旧版把异常吞掉只打一行警告，结果数据已覆盖、
+    校验和还是上一版，本机接续就会把正常数据误判为"被篡改"（11-30 就是这么卡住的）。
+    写失败直接抛错让 Action 变红，下一轮小时任务会自动重试。
     """
     batch = str(batch)[:19]
-    try:
-        sb("ingest_checksums?on_conflict=source,batch", "POST",
-           [{"source": source, "batch": batch, "rows": len(rows),
-             "sha256": canon_hash(rows)}],
-           {"Prefer": "resolution=merge-duplicates,return=minimal"})
-        print(f"  校验和已记：{source}/{batch}（{len(rows)} 行）")
-    except Exception as exc:  # noqa: BLE001
-        print(f"  ! 记校验和失败：{exc}", file=sys.stderr)
+    sha = sha or canon_hash(rows)
+    sb(f"{CHECKSUMS_TABLE}?on_conflict=source,batch", "POST",
+       [{"source": source, "batch": batch, "rows": len(rows), "sha256": sha}],
+       {"Prefer": "resolution=merge-duplicates,return=minimal"})
+    got = get_checksum(source, batch)
+    if got != sha:
+        raise RuntimeError(f"校验和回读不一致：写 {sha[:12]}…，读 {got[:12] or '空'}")
+    print(f"  校验和已记：{source}/{batch}（{len(rows)} 行，{sha[:12]}…）")
+
+
+def validate_day(day: str, day_rows: list[dict]) -> None:
+    """写入前的基本合理性检查，挡住截断/重复/全零这类坏批次。"""
+    seen: set[tuple] = set()
+    for r in day_rows:
+        if str(r.get("date"))[:10] != day:
+            raise SystemExit(f"{day} 的批次里混入了 {r.get('date')!r}")
+        key = (r.get("model_permaslug"), r.get("variant"))
+        if not key[0] or not key[1]:
+            raise SystemExit(f"{day} 有行缺少 model_permaslug / variant")
+        if key in seen:
+            raise SystemExit(f"{day} 主键重复：{key}")
+        seen.add(key)
+        if r.get("rankingmetricvalue", 0) < 0 or r.get("count", 0) < 0:
+            raise SystemExit(f"{day} 出现负数：{key}")
+    if sum(r.get("rankingmetricvalue", 0) for r in day_rows) <= 0:
+        raise SystemExit(f"{day} 所有模型的 rankingMetricValue 都是 0，拒绝写入")
+
+
+def fetch_all(path: str, page: int = 1000) -> list[dict]:
+    """PostgREST 单次最多回 1000 行，必须 limit/offset 翻页。"""
+    out: list[dict] = []
+    off = 0
+    while True:
+        sep = "&" if "?" in path else "?"
+        _, chunk = sb(f"{path}{sep}limit={page}&offset={off}")
+        if not chunk:
+            break
+        out.extend(chunk)
+        if len(chunk) < page:
+            break
+        off += page
+    return out
+
+
+def repair_checksums(source: str = "openrouter", *, dry_run: bool = False) -> int:
+    """按数据库里现有的数据重算校验和。
+
+    只用于修历史账（例如旧版写入后校验和没落库）。它会信任库里已有数据，
+    所以是**显式运维操作**，不在每次抓取时自动跑；发现数据可疑应先查来源。
+    """
+    days = sorted({str(r.get("date"))[:10] for r in
+                   fetch_all(f"{TABLE}?select=date&order=date.asc") if r.get("date")})
+    if not days:
+        print("库里没有数据，无需修复")
+        return 0
+    changed = 0
+    for day in days:
+        rows = fetch_all(f"{TABLE}?select=*&date=eq.{urllib.parse.quote(day)}"
+                         f"&order=model_permaslug.asc,variant.asc")
+        sha = canon_hash(rows)
+        old = get_checksum(source, day)
+        if old == sha:
+            print(f"  {day} {len(rows):4d} 行  一致")
+            continue
+        state = "新建" if not old else "修复"
+        print(f"  {day} {len(rows):4d} 行  {state}：{old[:12] or '空'}… → {sha[:12]}…")
+        if not dry_run:
+            save_checksum(source, day, rows, sha)
+        changed += 1
+    print(f"共 {len(days)} 天，{'待' if dry_run else '已'}处理 {changed} 天")
+    return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--repair-checksums", action="store_true",
+                    help="按库中现有数据重算并写回校验和（运维用）")
     args = ap.parse_args()
+
+    if args.repair_checksums:
+        if not SB_URL or not SB_KEY:
+            raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
+        return repair_checksums(dry_run=args.dry_run)
 
     payload = fetch()
     rows = payload.get("data") or []
-    day, n = pick_day(rows)
-    day_rows = [to_row(r, day) for r in rows if str(r.get("date", ""))[:10] == day]
+    day, day_rows = pick_day(rows)
+    day_rows = [to_row(r, day) for r in day_rows]
+    validate_day(day, day_rows)
 
     total = sum(r["total_prompt_tokens"] + r["total_completion_tokens"] for r in day_rows)
     print(f"快照日 {day}：{len(day_rows)} 个模型，{total:,} tokens")
@@ -189,10 +297,16 @@ def main() -> int:
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
 
-    st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
-               {"Prefer": "resolution=merge-duplicates,return=minimal"})
-    print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
-    save_checksum("openrouter", day, day_rows)
+    sha = canon_hash(day_rows)
+    old = get_checksum("openrouter", day)
+    if old == sha:
+        # 同一版本不重复写库：小时任务里大多数轮次都会走到这里
+        print(f"云端已是同一版本（{sha[:12]}…），跳过写入")
+    else:
+        st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
+                   {"Prefer": "resolution=merge-duplicates,return=minimal"})
+        print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
+        save_checksum("openrouter", day, day_rows, sha)
 
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=RETENTION_DAYS)).isoformat()
     st2, _ = sb(f"{TABLE}?date=lt.{cutoff}", "DELETE", None, {"Prefer": "return=minimal"})
