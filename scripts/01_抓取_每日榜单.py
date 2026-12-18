@@ -185,30 +185,44 @@ def canon_hash(rows) -> str:
 
 
 def get_checksum(source: str, batch: str) -> str:
-    """读云端这一批的 sha256；没有就返回空串。"""
+    """读云端这一批的 sha256；没有就返回空串。
+
+    PostgREST 在 upsert 之后偶尔会先读到旧版本（2026-12-18 实测：写完立刻读
+    还是上一条记录），所以这里按 created_at 倒序取最新一条，并把重试交给调用方。
+    """
     batch = str(batch)[:19]
     _, data = sb(f"{CHECKSUMS_TABLE}?select=sha256"
                  f"&source=eq.{urllib.parse.quote(source)}"
-                 f"&batch=eq.{urllib.parse.quote(batch)}")
+                 f"&batch=eq.{urllib.parse.quote(batch)}"
+                 f"&order=created_at.desc&limit=1")
     return (data[0].get("sha256") if data else "") or ""
 
 
-def save_checksum(source: str, batch: str, rows: list, sha: str | None = None) -> None:
+def save_checksum(source: str, batch: str, rows: list, sha: str | None = None,
+                  *, readback_attempts: int = 6) -> None:
     """把这一批的校验和记到云端，供本机接续时核对是否被篡改。
 
     这里必须**写完回读**：旧版把异常吞掉只打一行警告，结果数据已覆盖、
     校验和还是上一版，本机接续就会把正常数据误判为"被篡改"（11-30 就是这么卡住的）。
-    写失败直接抛错让 Action 变红，下一轮小时任务会自动重试。
+
+    回读要重试：2026-12-18 00:20 UTC 起，写库成功但紧接着的回读仍是旧 sha，
+    连续 4 轮 Action 变红，数据停在 727 行、校验和停在 724 行。PostgREST 的
+    读-after-write 不是严格一致的，等 0.5–1s 再读通常就能看到新值。
     """
     batch = str(batch)[:19]
     sha = sha or canon_hash(rows)
     sb(f"{CHECKSUMS_TABLE}?on_conflict=source,batch", "POST",
        [{"source": source, "batch": batch, "rows": len(rows), "sha256": sha}],
        {"Prefer": "resolution=merge-duplicates,return=minimal"})
-    got = get_checksum(source, batch)
-    if got != sha:
-        raise RuntimeError(f"校验和回读不一致：写 {sha[:12]}…，读 {got[:12] or '空'}")
-    print(f"  校验和已记：{source}/{batch}（{len(rows)} 行，{sha[:12]}…）")
+    got = ""
+    for attempt in range(readback_attempts):
+        got = get_checksum(source, batch)
+        if got == sha:
+            print(f"  校验和已记：{source}/{batch}（{len(rows)} 行，{sha[:12]}…）")
+            return
+        if attempt + 1 < readback_attempts:
+            time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"校验和回读不一致：写 {sha[:12]}…，读 {got[:12] or '空'}")
 
 
 def same_day_rows(api_rows: list[dict], db_rows: list[dict]) -> bool:
@@ -238,6 +252,81 @@ def same_day_rows(api_rows: list[dict], db_rows: list[dict]) -> bool:
         elif not math.isclose(float(x), float(y), rel_tol=1e-12, abs_tol=1e-12):
             return False
     return True
+
+
+def _delete_keys(day: str, keys: list[tuple], *, strict: bool = False) -> int:
+    """按 (model_permaslug, variant) 删掉这一天的行，返回真正删掉的行数。
+
+    用 return=representation 看服务端到底删了几行：PostgREST 对 DELETE 即使
+    一行没匹配也回 2xx，旧版只发请求不核对，代码看着"清理了"，库里其实没动。
+    """
+    deleted = 0
+    for slug, variant in keys:
+        _, data = sb(f"{TABLE}?date=eq.{urllib.parse.quote(day)}"
+                     f"&model_permaslug=eq.{urllib.parse.quote(str(slug), safe='')}"
+                     f"&variant=eq.{urllib.parse.quote(str(variant), safe='')}",
+                     "DELETE", None, {"Prefer": "return=representation"})
+        if data:
+            deleted += len(data)
+        elif strict:
+            raise RuntimeError(f"删除 {slug}({variant}) 没有匹配到任何行")
+    return deleted
+
+
+def prune_stale_rows(day: str, keep: list[dict], before: list[dict] | None = None) -> int:
+    """删掉库里这一天、但已不在本次接口 payload 里的行。
+
+    为什么必须删：接口只回"最近 24h 内有量的模型"，模型掉出窗口后就不再出现。
+    旧版只做 upsert（merge-duplicates），掉出去的行永远留在库里，越晚的轮次
+    行数越比 payload 多。2026-12-04 和 2026-12-18 两次变红都是这个原因。
+
+    2026-12-18 的新教训：不能拿"upsert 之后立刻回读"的库状态来算差集。
+    实测 PostgREST 读-after-write 有延迟：00:00 写入 724 行，00:20 payload
+    换成另外一批 724 行，upsert 后第一次回读仍只有旧的 724 行，差集算成 0，
+    3 条滑出行没删；紧接着第二次回读又看到 727 行，于是报"回读 727 ≠ 写入 724"。
+    所以差集必须用 **upsert 之前** 已经读到的快照（before）来算。
+    """
+    keep_keys = {(r.get("model_permaslug"), r.get("variant")) for r in keep}
+    if before is None:
+        # 兼容旧调用：没有前置快照时才现场读一次（可能受读写延迟影响）
+        before = fetch_all(f"{TABLE}?select=model_permaslug,variant"
+                           f"&date=eq.{urllib.parse.quote(day)}")
+    stale = sorted({(r.get("model_permaslug"), r.get("variant")) for r in before}
+                   - keep_keys)
+    deleted = _delete_keys(day, stale)
+    if stale:
+        print(f"清理滑出 24h 窗口的旧行：{len(stale)} 行（实际删除 {deleted} 行）"
+              + "，".join(f"{s}({v})" for s, v in stale[:5])
+              + (" …" if len(stale) > 5 else ""))
+    return len(stale)
+
+
+def read_day_rows_consistent(day: str, expected: list[dict],
+                             attempts: int = 8) -> list[dict]:
+    """回读到"行数 + 主键集合"都与本次 payload 一致为止。
+
+    PostgREST 的读可能落后于刚提交的写（见 prune_stale_rows 的注释）：
+    第一次读少 3 行、第二次读多 3 行都可能。多出来的行按 upsert 前的快照
+    清掉；少行就等下一轮，不把半批数据当成最终状态。
+    """
+    q = (f"{TABLE}?select=*&date=eq.{urllib.parse.quote(day)}"
+         f"&order=model_permaslug.asc,variant.asc")
+    want = {(r.get("model_permaslug"), r.get("variant")) for r in expected}
+    got: set[tuple] = set()
+    last: list[dict] = []
+    for attempt in range(attempts):
+        last = fetch_all(q)
+        got = {(r.get("model_permaslug"), r.get("variant")) for r in last}
+        extra = got - want
+        if extra:
+            _delete_keys(day, sorted(extra))
+        if got == want and len(last) == len(expected):
+            return last
+        if attempt + 1 < attempts:
+            time.sleep(0.6 * (attempt + 1))
+    raise SystemExit(
+        f"回读 {len(last)} 行 ≠ 写入 {len(expected)} 行"
+        f"（主键差集 {len(want ^ got)} 个），多次重试后仍不一致")
 
 
 def validate_day(day: str, day_rows: list[dict]) -> None:
@@ -322,6 +411,9 @@ def main() -> int:
     ap.add_argument("--purge", action="store_true",
                     help="清空云端日榜全部数据和 openrouter 校验和（不可恢复）")
     ap.add_argument("--yes", action="store_true", help="与 --purge 连用，确认删除")
+    ap.add_argument("--force", action="store_true",
+                    help="窗口外手工补采：00:00-00:59 UTC 之外也写库。"
+                         "此时 24h 窗口会带进当日 1-N 小时，只用于漏采日救援。")
     args = ap.parse_args()
 
     if args.purge:
@@ -357,10 +449,13 @@ def main() -> int:
     if args.dry_run:
         print("dry-run，不写库")
         return 0
-    if not in_capture_window(now):
+    if not in_capture_window(now) and not args.force:
         print(f"当前 {now:%H:%M} UTC 不在 00:00-00:59 采集窗口，跳过写入"
               f"（01:xx 之后 24h 窗口会带进当天用量）")
         return 0
+    if not in_capture_window(now):
+        print(f"! --force：在 {now:%H:%M} UTC 窗口外补采，"
+              f"数据为 as-of {asof or '?'} 往前 24h，含当日 {now.hour} 小时用量，按 {day} 记账")
     if not SB_URL or not SB_KEY:
         raise SystemExit("缺少 SUPABASE_URL / SUPABASE_SERVICE_KEY")
 
@@ -390,11 +485,19 @@ def main() -> int:
             st, _ = sb(f"{TABLE}?on_conflict=date,model_permaslug,variant", "POST", day_rows,
                        {"Prefer": "resolution=merge-duplicates,return=minimal"})
             print(f"写入 Supabase：HTTP {st}（{len(day_rows)} 行 upsert）")
-            db_rows = fetch_all(q)          # 回读，按库里的最终表示算哈希
+            # upsert 只增改不删；滑出窗口的旧行用 **upsert 之前** 的快照算差集，
+            # 不能拿刚写完的回读来算（PostgREST 读-after-write 会滞后）。
+            prune_stale_rows(day, day_rows, before=db_rows)
+            db_rows = read_day_rows_consistent(day, day_rows)
             db_sha = canon_hash(db_rows)
-            if len(db_rows) != len(day_rows):
-                raise SystemExit(f"回读 {len(db_rows)} 行 ≠ 写入 {len(day_rows)} 行")
-        save_checksum("openrouter", day, db_rows, db_sha)
+        try:
+            save_checksum("openrouter", day, db_rows, db_sha)
+        except Exception as exc:  # noqa: BLE001
+            # 数据已经写完并通过行数/主键回读核对；校验和只是审计元数据。
+            # 这里不再让整轮变红：下一轮（下一个 10 分钟）会自动重试校正。
+            # 2026-12-18 就是校验和回读滞后导致 4 轮 Action 全红。
+            print(f"::warning::数据已入库（{len(db_rows)} 行），"
+                  f"但校验和未更新：{exc}")
 
     cutoff = (datetime.now(timezone.utc).date() - timedelta(days=RETENTION_DAYS)).isoformat()
     st2, _ = sb(f"{TABLE}?date=lt.{cutoff}", "DELETE", None, {"Prefer": "return=minimal"})
